@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { doc, updateDoc, addDoc, collection, serverTimestamp, deleteDoc, query, getDocs, onSnapshot, arrayUnion } from 'firebase/firestore';
 import { db } from '../../services/firebase';
@@ -13,7 +13,7 @@ import { OrcamentoModalCaixinhas } from './OrcamentoModalCaixinhas';
 import { OrcamentoModalAgenda } from './OrcamentoModalAgenda';
 import { OrcamentoModalAssistente } from './OrcamentoModalAssistente'; 
 import { OrcamentoModalGraficos } from './OrcamentoModalGraficos';
-import { OrcamentoModalEdicaoCategorias } from './OrcamentoModalEdicaoCategorias'; // ✨ IMPORT NOVO
+import { OrcamentoModalEdicaoCategorias } from './OrcamentoModalEdicaoCategorias';
 
 export const OrcamentoLivreScreen = ({ 
   setActiveView, casalId, saidas, limiteMensalLazer, parceiro1, parceiro2, corP1, corP2, formatMoney, icons, currentUserRole, meuNome
@@ -22,6 +22,11 @@ export const OrcamentoLivreScreen = ({
   const [isProcessando, setIsProcessando] = useState(false);
   const [dicaRapida, setDicaRapida] = useState('Analisando o clima financeiro...');
   const [dicaDataFirebase, setDicaDataFirebase] = useState('');
+  const [docCarregado, setDocCarregado] = useState(false);
+  
+  // Controles de trava e fila única da dica diária
+  const gerandoDicaRef = useRef(false);
+  const dicaTravadaHojeRef = useRef(false);
   
   const [rendaP1, setRendaP1] = useState(0);
   const [rendaP2, setRendaP2] = useState(0);
@@ -41,12 +46,12 @@ export const OrcamentoLivreScreen = ({
   const [simTitulo, setSimTitulo] = useState('');
   const [simData, setSimData] = useState('');
   const [simItems, setSimItems] = useState([{ id: 1, nome: '', valor: '', responsavel: 'ambos', categoria: '' }]);
-  const [simEstimado, setSimEstimado] = useState(''); // ✨ NOVO: Guardar o valor caso os itens sejam apagados
+  const [simEstimado, setSimEstimado] = useState('');
   const [saidaExpandida, setSaidaExpandida] = useState<string | null>(null);
   const [editandoLimite, setEditandoLimite] = useState(false);
   
   const [modalConcluir, setModalConcluir] = useState<any | null>(null);
-  const [modalCategorias, setModalCategorias] = useState<any | null>(null); // ✨ NOVO: Controlar o popup de categorias
+  const [modalCategorias, setModalCategorias] = useState<any | null>(null);
   
   const [passoConclusao, setPassoConclusao] = useState<'pergunta' | 'ajuste' | 'sobra'>('pergunta');
   const [valorRealFinal, setValorRealFinal] = useState('');
@@ -75,6 +80,7 @@ export const OrcamentoLivreScreen = ({
         if (data.rendaP1) setRendaP1(Number(data.rendaP1));
         if (data.rendaP2) setRendaP2(Number(data.rendaP2));
       }
+      setDocCarregado(true);
     });
     return () => unsub();
   }, [casalId]);
@@ -153,30 +159,111 @@ export const OrcamentoLivreScreen = ({
   const restanteLazer = limiteMensalLazer - gastoEPlanejado;
   const porcentagemUso = Math.min((gastoEPlanejado / limiteMensalLazer) * 100, 100);
 
-  // ✨ AGORA A MATEMÁTICA LÊ DO CAMPO NOVO SE NÃO TIVER ITENS
   const totalSimulacao = simItems.length > 0 
     ? simItems.reduce((acc: number, curr: any) => acc + Number(curr.valor || 0), 0)
     : Number(simEstimado || 0);
 
+  // Mantém os valores financeiros atualizados sem reiniciar o loop de tentativas
+  const dadosContextoRef = useRef({ limiteMensalLazer, gastoEPlanejado, diasParaRenovar });
+  dadosContextoRef.current = { limiteMensalLazer, gastoEPlanejado, diasParaRenovar };
+
   useEffect(() => {
     let isMounted = true;
-    const gerenciarDicaDiaria = async () => {
-      if (!casalId) return;
-      if (dicaDataFirebase === dataHojeStr) return;
-      try {
-        const ctx = `Limite mensal do casal: R$ ${limiteMensalLazer}. Já planearam/gastaram: R$ ${gastoEPlanejado}. Faltam ${diasParaRenovar} dias para virar o mês.`;
-        const pg = `Dê 1 dica financeira amigável ou sugestão de lazer de 1 linha sobre como aproveitar esse orçamento de acordo com a sobra. Seja romântico e inspirador. Sem usar emojis na resposta.`;
-        const resposta = await enviarMensagemParaGemini(pg, ctx);
-        const textoLimpo = resposta.replace(/^"|"$/g, '');
-        if (isMounted && textoLimpo) await updateDoc(doc(db, 'casais', casalId), { dicaLazerData: dataHojeStr, dicaLazerTexto: textoLimpo });
-      } catch (e) { }
-    };
-    if (dicaDataFirebase !== '' && dicaDataFirebase !== dataHojeStr) gerenciarDicaDiaria();
-    else if (dicaDataFirebase === '') gerenciarDicaDiaria();
-    return () => { isMounted = false; };
-  }, [casalId, limiteMensalLazer, gastoEPlanejado, diasParaRenovar, dicaDataFirebase, dataHojeStr]); 
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-  // ✨ INICIALIZANDO O ROLÊ COMO VAZIO
+    const esperar = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timeoutId = setTimeout(resolve, ms);
+      });
+
+    const isRespostaValida = (texto: string) => {
+      if (!texto) return false;
+      const lower = texto.toLowerCase();
+      return (
+        !lower.startsWith('desculpe, meu sistema') &&
+        !lower.startsWith('não consegui gerar') &&
+        !lower.startsWith('erro ')
+      );
+    };
+
+    const gerenciarDicaDiaria = async () => {
+      if (!casalId || !docCarregado) return;
+
+      // 1. Se já gerou hoje (no Firebase ou em memória), trava e não chama a IA
+      if (dicaDataFirebase === dataHojeStr || dicaTravadaHojeRef.current) {
+        dicaTravadaHojeRef.current = true;
+        return;
+      }
+
+      // 2. Verifica cache local do dia para evitar gasto repetido caso o banco demore a sincronizar
+      const chaveCacheLocal = `dica_lazer_${casalId}_${dataHojeStr}`;
+      const dicaLocalSalva = localStorage.getItem(chaveCacheLocal);
+      if (dicaLocalSalva && isRespostaValida(dicaLocalSalva)) {
+        dicaTravadaHojeRef.current = true;
+        setDicaRapida(dicaLocalSalva);
+        updateDoc(doc(db, 'casais', casalId), {
+          dicaLazerData: dataHojeStr,
+          dicaLazerTexto: dicaLocalSalva,
+        }).catch(() => {});
+        return;
+      }
+
+      // 3. Evita abrir duas filas simultâneas
+      if (gerandoDicaRef.current) return;
+      gerandoDicaRef.current = true;
+
+      let tentativa = 0;
+
+      try {
+        while (isMounted && !dicaTravadaHojeRef.current) {
+          tentativa += 1;
+          const { limiteMensalLazer: limite, gastoEPlanejado: gasto, diasParaRenovar: dias } = dadosContextoRef.current;
+
+          try {
+            const ctx = `Limite mensal do casal: R$ ${limite}. Já planejaram/gastaram: R$ ${gasto}. Faltam ${dias} dias para virar o mês.`;
+            const pg = `Dê 1 dica financeira amigável ou sugestão de lazer de 1 linha sobre como aproveitar esse orçamento de acordo com a sobra. Seja romântico e inspirador. Sem usar emojis na resposta.`;
+            
+            const resposta = await enviarMensagemParaGemini(pg, ctx);
+            const textoLimpo = (resposta || '').replace(/^"|"$/g, '').trim();
+
+            if (isRespostaValida(textoLimpo)) {
+              // Conseguiu gerar: trava definitivamente para hoje e salva
+              dicaTravadaHojeRef.current = true;
+              localStorage.setItem(chaveCacheLocal, textoLimpo);
+
+              if (isMounted) {
+                setDicaRapida(textoLimpo);
+              }
+
+              await updateDoc(doc(db, 'casais', casalId), {
+                dicaLazerData: dataHojeStr,
+                dicaLazerTexto: textoLimpo,
+              });
+              break;
+            }
+          } catch (e) {
+            // Falha na tentativa: segue para o tempo de espera abaixo
+          }
+
+          if (!isMounted || dicaTravadaHojeRef.current) break;
+
+          // Espera progressiva antes de tentar de novo (4s -> 8s -> 16s -> máximo 30s)
+          const tempoEsperaMs = Math.min(4000 * Math.pow(2, tentativa - 1), 30000);
+          await esperar(tempoEsperaMs);
+        }
+      } finally {
+        gerandoDicaRef.current = false;
+      }
+    };
+
+    gerenciarDicaDiaria();
+
+    return () => {
+      isMounted = false;
+      if (timeoutId) clearTimeout(timeoutId);
+    };
+  }, [casalId, docCarregado, dicaDataFirebase, dataHojeStr]);
+
   const abrirNovoPlano = () => {
     setIdEdicao(null); setSimTitulo(''); setSimData('');
     setSimItems([]); setSimEstimado(''); 
@@ -245,7 +332,7 @@ export const OrcamentoLivreScreen = ({
       const deletarPromises: any[] = [];
       querySnapshot.forEach((despesaDoc) => {
         if (despesaDoc.data().desc?.includes(saidaParaReabrir.titulo)) {
-            deletarPromises.push(deleteDoc(doc(db, 'casais', casalId, 'despesas_rapidas', despesaDoc.id)));
+          deletarPromises.push(deleteDoc(doc(db, 'casais', casalId, 'despesas_rapidas', despesaDoc.id)));
         }
       });
       await Promise.all(deletarPromises);
@@ -357,14 +444,14 @@ export const OrcamentoLivreScreen = ({
         formatMoney={formatMoney} parceiro1={parceiro1} parceiro2={parceiro2} isProcessando={isProcessando}
         abrirEdicao={abrirEdicao} prepararConclusao={prepararConclusao} handleReabrirPasseio={handleReabrirPasseio}
         caixinhasValidas={caixinhasValidas} casalId={casalId} categoriasUnicas={categoriasUnicas} 
-        setModalCategorias={setModalCategorias} // ✨ PASSANDO A FUNÇÃO DE ABRIR O NOVO MODAL
+        setModalCategorias={setModalCategorias}
       />
 
       {avisoPendenciasAberto && createPortal(
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
           <div className="animate-fade-in" style={{ background: 'var(--code-bg)', borderRadius: '28px', padding: '32px 24px', width: '100%', maxWidth: '360px', textAlign: 'center', boxShadow: '0 20px 40px rgba(0,0,0,0.3)', border: '1px solid #f59e0b' }}>
             <div style={{ marginBottom: '16px', color: '#f59e0b', display: 'flex', justifyContent: 'center' }}>
-               <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+              <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
             </div>
             <h3 style={{ margin: '0 0 12px 0', color: 'var(--text-h)' }}>Existem Pendências!</h3>
             <p style={{ color: 'var(--text)', marginBottom: '12px', fontSize: '0.9rem', lineHeight: '1.5' }}>Vocês têm <strong>{pendenciasPassadas.length}</strong> passeio(s) de meses anteriores que ainda estão em aberto.</p>
@@ -379,7 +466,7 @@ export const OrcamentoLivreScreen = ({
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
           <div className="animate-fade-in" style={{ background: 'var(--code-bg)', borderRadius: '28px', padding: '32px 24px', width: '100%', maxWidth: '360px', textAlign: 'center', boxShadow: '0 20px 40px rgba(0,0,0,0.3)', border: '1px solid #ef4444' }}>
             <div style={{ marginBottom: '16px', color: '#ef4444', display: 'flex', justifyContent: 'center' }}>
-               <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
+              <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
             </div>
             <h3 style={{ margin: '0 0 12px 0', color: 'var(--text-h)' }}>Reabrir Passeio?</h3>
             <p style={{ color: 'var(--text)', marginBottom: '12px', fontSize: '0.9rem', lineHeight: '1.5' }}>Deseja reabrir <strong>"{saidaParaReabrir.titulo}"</strong> para ajustes?</p>
@@ -397,14 +484,13 @@ export const OrcamentoLivreScreen = ({
       <OrcamentoModalPlanner
         simuladorAberto={simuladorAberto} setSimuladorAberto={setSimuladorAberto} isProcessando={isProcessando}
         idEdicao={idEdicao} simTitulo={simTitulo} setSimTitulo={setSimTitulo} simData={simData} setSimData={setSimData}
-        simItems={simItems} setSimItems={setSimItems} simEstimado={simEstimado} setSimEstimado={setSimEstimado} // ✨ Passando as novas variáveis
+        simItems={simItems} setSimItems={setSimItems} simEstimado={simEstimado} setSimEstimado={setSimEstimado}
         parceiro1={parceiro1} parceiro2={parceiro2} corP1={corP1} corP2={corP2} 
         handleSalvarPlano={handleSalvarPlano} handleExcluirPlano={handleExcluirPlano}
         simCaixinha={simCaixinha} setSimCaixinha={setSimCaixinha} caixinhasValidas={caixinhasValidas} formatMoney={formatMoney}
         categoriasUnicas={categoriasUnicas}
       />
 
-      {/* ✨ RENDERIZANDO O NOVO MODAL DE CATEGORIAS */}
       <OrcamentoModalEdicaoCategorias 
         modalCategorias={modalCategorias} setModalCategorias={setModalCategorias}
         categoriasUnicas={categoriasUnicas} casalId={casalId}

@@ -112,14 +112,17 @@ export const HubScreen = ({
         try {
           const prompt = `Você é um conselheiro financeiro de casais. O usuário logado é ${meuNome} e o seu parceiro(a) é ${nomeDoParceiro}. Crie apenas uma frase ou pergunta criativa, curta (máximo 120 caracteres) e amigável para inspirar ${meuNome} a cuidar do futuro financeiro do casal hoje. Seja leve e evite clichês. Não use aspas.`;
           
-          const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { maxOutputTokens: 50, temperature: 0.8 }
-            })
-          });
+          const response = await fetch(
+  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
+  {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { maxOutputTokens: 300, temperature: 0.8 }
+    })
+  }
+);
 
           const data = await response.json();
           const textoIA = data.candidates[0].content.parts[0].text.trim();
